@@ -1,0 +1,285 @@
+<?php
+// This is a reusable template for program dashboards.
+// Before including this file, you must define the following variables:
+//
+// $program_config = [
+//     'program_type' => 'Medical', // The type stored in the 'assistance' table
+//     'page_title' => 'Medical Assistance Dashboard', // The <title> of the page
+//     'program_title' => 'Medical Assistance Overview', // The title displayed on the page
+//     'theme_color' => 'red', // TailwindCSS color name (e.g., 'red', 'blue', 'purple')
+//     'sidebar_path' => '../../includes/medical/sidebar.php', // Path to the specific sidebar
+//     'icon' => '<path d="..."/>' // SVG path for the program icon
+// ];
+
+// Default to an empty config if not set, to prevent errors.
+$program_config = $program_config ?? [];
+$program_type = $program_config['program_type'] ?? 'Unknown';
+$page_title = $program_config['page_title'] ?? 'Dashboard';
+$program_title = $program_config['program_title'] ?? 'Overview';
+$theme_color = $program_config['theme_color'] ?? 'gray';
+$sidebar_path = $program_config['sidebar_path'] ?? '';
+$icon = $program_config['icon'] ?? '';
+
+// --- Data Fetching ---
+if (session_status() === PHP_SESSION_NONE) {
+    session_start();
+}
+require_once '../../config.php'; // Establishes $pdo connection
+
+$user_id = $_SESSION['user_id'] ?? 0; // Get logged-in user's ID
+
+$stats = [
+    'total' => 0,
+    'monthly' => 0,
+    'weekly' => 0,
+    'daily' => 0,
+];
+$recent_activities = [];
+$weekly_chart_data = array_fill(0, 7, 0); // Sun-Sat
+$monthly_chart_data = array_fill(0, 12, 0); // Jan-Dec
+
+try {
+    // Fetch stats for the logged-in user for the specific program
+    $stmt = $pdo->prepare("SELECT 
+        COUNT(a.assistance_id) as total,
+        SUM(CASE WHEN a.request_date >= DATE_FORMAT(NOW(), '%Y-%m-01') THEN 1 ELSE 0 END) as monthly,
+        SUM(CASE WHEN a.request_date >= DATE_SUB(NOW(), INTERVAL 1 WEEK) THEN 1 ELSE 0 END) as weekly,
+        SUM(CASE WHEN DATE(a.request_date) = CURDATE() THEN 1 ELSE 0 END) as daily
+        FROM assistance a WHERE a.approved_by = ? AND a.type = ?");
+    $stmt->execute([$user_id, $program_type]);
+    $stats = $stmt->fetch(PDO::FETCH_ASSOC);
+
+    // Fetch data for weekly chart (last 7 days)
+    $stmt = $pdo->prepare("SELECT DAYOFWEEK(a.request_date) as day, COUNT(*) as count FROM assistance a WHERE a.approved_by = ? AND a.type = ? AND a.request_date >= DATE_SUB(NOW(), INTERVAL 7 DAY) GROUP BY DAYOFWEEK(a.request_date)");
+    $stmt->execute([$user_id, $program_type]);
+    while ($row = $stmt->fetch(PDO::FETCH_ASSOC)) {
+        $weekly_chart_data[$row['day'] - 1] = $row['count']; // DAYOFWEEK is 1-7 (Sun-Sat)
+    }
+
+    // Fetch data for monthly chart (current year)
+    $stmt = $pdo->prepare("SELECT MONTH(a.request_date) as month, COUNT(*) as count FROM assistance a WHERE a.approved_by = ? AND a.type = ? AND YEAR(a.request_date) = YEAR(NOW()) GROUP BY MONTH(a.request_date)");
+    $stmt->execute([$user_id, $program_type]);
+    while ($row = $stmt->fetch(PDO::FETCH_ASSOC)) {
+        $monthly_chart_data[$row['month'] - 1] = $row['count']; // MONTH is 1-12
+    }
+
+    // Fetch recent activities for the logged-in user for the specific program
+    $stmt = $pdo->prepare("
+        SELECT m.first_name, m.last_name, a.status, a.request_date as submitted_at 
+        FROM assistance a JOIN member m ON a.member_id = m.member_id 
+        WHERE a.approved_by = ? AND a.type = ? ORDER BY a.request_date DESC LIMIT 4");
+    $stmt->execute([$user_id, $program_type]);
+    $recent_activities = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+} catch (PDOException $e) {
+    error_log("User Dashboard DB Error: " . $e->getMessage());
+}
+?>
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title><?php echo htmlspecialchars($page_title); ?> - CSWD</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <style>
+        body {
+            font-family: 'Inter', sans-serif;
+            @apply bg-gray-100;
+        }
+    </style>
+</head>
+<body class="min-h-screen text-gray-800">
+    
+    <div class="flex min-h-screen">
+        <?php
+            if (file_exists($sidebar_path)) {
+                include_once $sidebar_path;
+            }
+        ?>
+    
+        <!-- Main Content Area -->
+        <div class="flex-1 flex flex-col">
+            <?php include_once '../../includes/header.php'; ?>
+            
+            <section class="bg-white p-6 shadow-md">
+                <h2 class="text-2xl font-bold text-gray-800 mb-2">Dashboard Overview</h2>
+                <p class="text-gray-500 mb-6">A quick overview of all the programs and beneficiaries</p>
+
+                <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4 mb-8">
+                    <!-- Program-specific Card -->
+                    <div class="bg-<?php echo $theme_color; ?>-50 p-6 rounded-2xl shadow-sm border border-<?php echo $theme_color; ?>-100 flex flex-col col-span-full">
+                        <div class="flex justify-between items-start mb-4">
+                            <div class="flex items-center space-x-2">
+                                <svg xmlns="http://www.w3.org/2000/svg" class="h-6 w-6 text-<?php echo $theme_color; ?>-500" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                                    <?php echo $icon; ?>
+                                </svg>
+                                <span class="text-sm font-semibold text-gray-700"><?php echo htmlspecialchars($program_title); ?></span>
+                            </div>
+                            <span class="text-2xl font-bold text-<?php echo $theme_color; ?>-500"><?php echo number_format($stats['total'] ?? 0); ?></span>
+                        </div>
+                        <div>
+                            <p class="text-xs text-gray-500">Your total applications</p>
+                            <p class="text-sm text-gray-500 mt-2">
+                                <span class="text-<?php echo $theme_color; ?>-500 font-bold"><?php echo $stats['monthly'] ?? 0; ?></span> This Month
+                                <span class="ml-4 text-<?php echo $theme_color; ?>-500 font-bold"><?php echo $stats['weekly'] ?? 0; ?></span> This Week
+                                <span class="ml-4 text-<?php echo $theme_color; ?>-500 font-bold"><?php echo $stats['daily'] ?? 0; ?></span> Today
+                            </p>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
+                    <!-- Chart and Summary Section -->
+                    <div class="lg:col-span-2 bg-white p-6 rounded-2xl shadow-md border border-gray-200">
+                        <div class="flex justify-between items-center mb-4">
+                            <h3 class="text-lg font-semibold text-gray-800"><?php echo htmlspecialchars($program_title); ?></h3>
+                            <div class="flex space-x-2">
+                                <button id="monthly-chart-btn" class="px-4 py-2 text-sm font-medium rounded-lg text-gray-500 hover:bg-gray-100 transition-colors">Monthly</button>
+                                <button id="weekly-chart-btn" class="px-4 py-2 text-sm font-medium rounded-lg text-white bg-<?php echo $theme_color; ?>-500 hover:bg-<?php echo $theme_color; ?>-600 transition-colors">Weekly</button>
+                            </div>
+                        </div>
+                        <div class="h-64">
+                            <canvas id="barChart"></canvas>
+                        </div>
+                        <div class="flex justify-between items-center mt-4 text-center">
+                            <div>
+                                <p class="font-bold text-gray-800 text-lg" id="chart-monthly-count"><?php echo $stats['monthly'] ?? 0; ?></p>
+                                <p class="text-gray-500 text-sm">This Month</p>
+                            </div>
+                            <div>
+                                <p class="font-bold text-gray-800 text-lg" id="chart-weekly-count"><?php echo $stats['weekly'] ?? 0; ?></p>
+                                <p class="text-gray-500 text-sm">This Week</p>
+                            </div>
+                            <div>
+                                <p class="font-bold text-gray-800 text-lg" id="chart-daily-count"><?php echo $stats['daily'] ?? 0; ?></p>
+                                <p class="text-gray-500 text-sm">Today</p>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Recent Activities Section -->
+                    <div class="lg:col-span-1 bg-white p-6 rounded-2xl shadow-md border border-gray-200">
+                        <h3 class="text-lg font-semibold text-gray-800 mb-4">Recent Activities</h3>
+                        <ul class="space-y-4">
+                            <?php if (empty($recent_activities)): ?>
+                                <li class="text-center text-gray-500 py-4">No recent activities.</li>
+                            <?php else: ?>
+                                <?php foreach ($recent_activities as $activity):
+                                    $status_class = '';
+                                    $status_icon = '';
+                                    switch ($activity['status']) {
+                                        case 'Approved':
+                                            $status_class = 'bg-green-100 text-green-500';
+                                            $status_icon = '<path fill-rule="evenodd" d="M16.707 5.293a1 1 0 010 1.414l-8 8a1 1 0 01-1.414 0l-4-4a1 1 0 011.414-1.414L8 12.586l7.293-7.293a1 1 0 011.414 0z" clip-rule="evenodd" />';
+                                            break;
+                                        case 'Rejected':
+                                        case 'Denied':
+                                            $status_class = 'bg-red-100 text-red-500';
+                                            $status_icon = '<path fill-rule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zM8.707 7.293a1 1 0 00-1.414 1.414L8.586 10l-1.293 1.293a1 1 0 101.414 1.414L10 11.414l1.293 1.293a1 1 0 001.414-1.414L11.414 10l1.293-1.293a1 1 0 00-1.414-1.414L10 8.586 8.707 7.293z" clip-rule="evenodd" />';
+                                            break;
+                                        default: // Pending, Submitted
+                                            $status_class = 'bg-yellow-100 text-yellow-500';
+                                            $status_icon = '<path fill-rule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zm1-12a1 1 0 10-2 0v4a1 1 0 00.293.707l2.828 2.829a1 1 0 101.414-1.415L11 9.586V6z" clip-rule="evenodd" />';
+                                            break;
+                                    }
+                                ?>
+                                <li class="flex items-start space-x-3">
+                                    <div class="flex-shrink-0 w-8 h-8 rounded-full <?php echo $status_class; ?> flex items-center justify-center">
+                                        <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" viewBox="0 0 20 20" fill="currentColor"><?php echo $status_icon; ?></svg>
+                                    </div>
+                                    <div class="flex-1">
+                                        <p class="text-sm font-medium text-gray-700">
+                                            Application for <span class="font-bold"><?php echo htmlspecialchars($activity['first_name'] . ' ' . $activity['last_name']); ?></span> is now <span class="font-bold"><?php echo htmlspecialchars($activity['status']); ?></span>.
+                                        </p>
+                                        <p class="text-xs text-gray-400 mt-1"><?php echo date('M d, Y h:i A', strtotime($activity['submitted_at'])); ?></p>
+                                    </div>
+                                </li>
+                                <?php endforeach; ?>
+                            <?php endif; ?>
+                        </ul>
+                    </div>
+                </div>
+            </section>
+        </div>
+    </div>
+
+    <script>
+        document.addEventListener('DOMContentLoaded', () => {
+            const themeColor = '<?php echo $theme_color; ?>';
+            // Tailwind doesn't support dynamic class names like `bg-${themeColor}-500`.
+            // We need to map the color name to its actual RGBA value for Chart.js.
+            const colorMap = {
+                red: 'rgba(239, 68, 68, 0.8)',
+                blue: 'rgba(59, 130, 246, 0.8)',
+                purple: 'rgba(139, 92, 246, 0.8)',
+                green: 'rgba(34, 197, 94, 0.8)',
+                cyan: 'rgba(22, 163, 74, 0.8)',
+                gray: 'rgba(107, 114, 128, 0.8)'
+            };
+            const chartBackgroundColor = colorMap[themeColor] || colorMap['gray'];
+
+            // Data for the charts
+            const chartData = {
+                monthly: <?php echo json_encode($monthly_chart_data); ?>,
+                weekly: <?php echo json_encode($weekly_chart_data); ?>,
+                monthlyLabels: ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'],
+                weeklyLabels: ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
+            };
+
+            const barCtx = document.getElementById('barChart').getContext('2d');
+            const barChart = new Chart(barCtx, {
+                type: 'bar',
+                data: {
+                    labels: chartData.weeklyLabels,
+                    datasets: [{
+                        label: 'Beneficiaries',
+                        data: chartData.weekly,
+                        backgroundColor: chartBackgroundColor,
+                        borderRadius: 10,
+                    }]
+                },
+                options: {
+                    responsive: true,
+                    maintainAspectRatio: false,
+                    scales: {
+                        y: { beginAtZero: true, grid: { display: false }, ticks: { display: false } },
+                        x: { grid: { display: false } }
+                    },
+                    plugins: { legend: { display: false } }
+                }
+            });
+
+            // Button switching logic
+            const monthlyBtn = document.getElementById('monthly-chart-btn');
+            const weeklyBtn = document.getElementById('weekly-chart-btn');
+
+            monthlyBtn.addEventListener('click', () => {
+                barChart.data.datasets[0].data = chartData.monthly;
+                barChart.data.labels = chartData.monthlyLabels;
+                barChart.update();
+                monthlyBtn.classList.remove('text-gray-500', 'hover:bg-gray-100');
+                monthlyBtn.classList.add('text-white', `bg-${themeColor}-500`);
+                weeklyBtn.classList.remove('text-white', `bg-${themeColor}-500`);
+                weeklyBtn.classList.add('text-gray-500', 'hover:bg-gray-100');
+            });
+
+            weeklyBtn.addEventListener('click', () => {
+                barChart.data.datasets[0].data = chartData.weekly;
+                barChart.data.labels = chartData.weeklyLabels;
+                barChart.update();
+                weeklyBtn.classList.remove('text-gray-500', 'hover:bg-gray-100');
+                weeklyBtn.classList.add('text-white', `bg-${themeColor}-500`);
+                monthlyBtn.classList.remove('text-white', `bg-${themeColor}-500`);
+                monthlyBtn.classList.add('text-gray-500', 'hover:bg-gray-100');
+            });
+        });
+    </script>
+
+</body>
+</html>
+
